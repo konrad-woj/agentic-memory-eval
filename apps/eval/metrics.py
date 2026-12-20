@@ -288,6 +288,8 @@ class TaskResult:
     latency_s: float
     raw_answer: str
     tool_calls: list[dict]
+    retrieval_error: str | None = None
+    run: int = 0
 
 
 @dataclass

@@ -2,30 +2,33 @@
 run_eval.py — Three-layer evaluation harness.
 
 Usage:
-    python run_eval.py                       # all scenarios, both agents
+    python run_eval.py                       # all scenarios, all agents
     python run_eval.py --scenario temporal   # filter by name
     python run_eval.py --agent baseline      # one agent only
+    python run_eval.py --runs 3              # repeat, report mean and spread
+    python run_eval.py --distractors 30      # add 30 neutral facts per scenario
 """
 
 import argparse
 import asyncio
 import json
 import os
+import statistics
 from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 load_dotenv()
 
-from agents import BaselineAgent, CogneeAgent, VectorAgent
+from agents import BaselineAgent, CogneeAgent, FullContextAgent, VectorAgent
 from metrics import (
     E2EScore, TaskResult,
     aggregate_e2e, score_actions, score_answer_heuristic, score_retrieval,
 )
-from scenarios import SCENARIOS, Scenario, get_task_count
+from scenarios import SCENARIOS, Scenario, get_task_count, with_distractors
 
 
-async def evaluate_task(agent, task, scenario_name: str = "") -> TaskResult:
+async def evaluate_task(agent, task, scenario_name: str = "", run: int = 0) -> TaskResult:
     result = await agent.execute_task(task.instruction)
     answer = result["answer"]
     action_log = result["action_log"]
@@ -39,11 +42,13 @@ async def evaluate_task(agent, task, scenario_name: str = "") -> TaskResult:
         latency_s=result["latency_s"],
         raw_answer=answer,
         tool_calls=action_log,
+        retrieval_error=result.get("retrieval_error"),
+        run=run,
     )
 
 
 async def evaluate_scenario(
-    scenario: Scenario, agent, agent_name: str, console,
+    scenario: Scenario, agent, agent_name: str, console, run: int = 0,
 ) -> tuple[E2EScore, list[TaskResult]]:
     console.print(f"\n  [bold cyan]{scenario.name}[/bold cyan] ({agent_name})")
 
@@ -54,7 +59,7 @@ async def evaluate_scenario(
     task_results = []
     for i, task in enumerate(scenario.tasks):
         console.print(f"\n  Task {i+1}: {task.instruction[:65]}...")
-        tr = await evaluate_task(agent, task, scenario.name)
+        tr = await evaluate_task(agent, task, scenario.name, run)
         task_results.append(tr)
 
         a = tr.action
@@ -67,6 +72,8 @@ async def evaluate_scenario(
                 console.print(f"         [dim red]{c.reason}[/dim red]")
 
         console.print(f"    Retrieval: {tr.retrieval.recall:.0%} | Contains: {tr.answer.contains_score:.0%} | {tr.latency_s:.1f}s")
+        if tr.retrieval_error:
+            console.print(f"    [bold red]RETRIEVAL ERROR (scored as empty context): {tr.retrieval_error}[/bold red]")
 
     return aggregate_e2e(agent_name, scenario.name, task_results, store_lat), task_results
 
@@ -95,7 +102,28 @@ def print_report(all_e2e: dict[str, list[E2EScore]], all_tasks: dict[str, list[T
     ]
     for label, fn in metrics:
         t.add_row(label, *[fn(scores) for scores in all_e2e.values()])
+    t.add_row("Retrieval Errors", *[
+        str(sum(1 for tr in trs if tr.retrieval_error)) for trs in all_tasks.values()
+    ])
     console.print(t)
+
+    # ── Across runs (mean ± sample SD of per-run action pass rate) ──
+    runs = sorted({tr.run for trs in all_tasks.values() for tr in trs})
+    if len(runs) > 1:
+        t_runs = Table(title=f"ACTION PASS RATE ACROSS {len(runs)} RUNS (task-level mean per run)")
+        t_runs.add_column("Agent", style="bold")
+        t_runs.add_column("Mean", justify="center")
+        t_runs.add_column("SD", justify="center")
+        t_runs.add_column("Min–Max", justify="center")
+        for name, trs in all_tasks.items():
+            per_run = [
+                statistics.mean(tr.action.pass_rate for tr in trs if tr.run == r)
+                for r in runs if any(tr.run == r for tr in trs)
+            ]
+            sd = statistics.stdev(per_run) if len(per_run) > 1 else 0.0
+            t_runs.add_row(name, f"{statistics.mean(per_run):.0%}", f"{sd:.1%}",
+                           f"{min(per_run):.0%}–{max(per_run):.0%}")
+        console.print(t_runs)
 
     # ── Retrieval + Answer ──
     t2 = Table(title="RETRIEVAL & ANSWER")
@@ -148,14 +176,16 @@ def print_report(all_e2e: dict[str, list[E2EScore]], all_tasks: dict[str, list[T
     console.print(t4)
 
 
-def save_results(all_tasks: dict[str, list[TaskResult]]):
+def save_results(all_tasks: dict[str, list[TaskResult]], config: dict):
     Path("eval_results").mkdir(exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = f"eval_results/results_{ts}.json"
 
     out = {
-        agent: [
+        "config": config,
+        "results": {agent: [
             {
+                "run": tr.run,
                 "scenario": tr.scenario,
                 "instruction": tr.instruction,
                 "difficulty": tr.difficulty,
@@ -168,11 +198,12 @@ def save_results(all_tasks: dict[str, list[TaskResult]]):
                 "answer_correctness": tr.answer.correctness,
                 "answer_contains": tr.answer.contains_score,
                 "tool_calls": tr.tool_calls,
+                "retrieval_error": tr.retrieval_error,
                 "latency_s": tr.latency_s,
             }
             for tr in trs
         ]
-        for agent, trs in all_tasks.items()
+        for agent, trs in all_tasks.items()},
     }
 
     with open(path, "w") as f:
@@ -183,7 +214,9 @@ def save_results(all_tasks: dict[str, list[TaskResult]]):
 async def main():
     parser = argparse.ArgumentParser(description="Cognee KG vs InMemory baseline evaluation")
     parser.add_argument("--scenario", type=str, default=None, help="Filter scenarios by name substring")
-    parser.add_argument("--agent", choices=["cognee", "vector", "baseline"], default=None, help="Run only one agent")
+    parser.add_argument("--agent", choices=["cognee", "vector", "baseline", "full"], default=None, help="Run only one agent")
+    parser.add_argument("--runs", type=int, default=1, help="Repeat the whole eval N times (distractor sampling and graph extraction vary per run)")
+    parser.add_argument("--distractors", type=int, default=0, help="Add N neutral distractor facts to every scenario (max 40)")
     args = parser.parse_args()
 
     from rich.console import Console
@@ -191,7 +224,8 @@ async def main():
 
     model = os.getenv("LLM_MODEL", "llama3.1:8b")
     console.print(f"[bold]Cognee KG vs InMemory Baseline[/bold]")
-    console.print(f"LLM: {model} | Scenarios: {len(SCENARIOS)} | Tasks: {get_task_count()}")
+    console.print(f"LLM: {model} | Scenarios: {len(SCENARIOS)} | Tasks: {get_task_count()} "
+                  f"| Runs: {args.runs} | Distractors/scenario: {args.distractors}")
 
     scenarios = SCENARIOS
     if args.scenario:
@@ -207,27 +241,36 @@ async def main():
         agents["Vector (ablation)"] = VectorAgent
     if args.agent in (None, "baseline"):
         agents["Baseline"] = BaselineAgent
+    if args.agent in (None, "full"):
+        agents["Full context (control)"] = FullContextAgent
 
     all_e2e: dict[str, list[E2EScore]] = {n: [] for n in agents}
     all_tasks: dict[str, list[TaskResult]] = {n: [] for n in agents}
 
-    for agent_name, agent_cls in agents.items():
-        console.print(f"\n{'─'*65}")
-        console.print(f"[bold green]{agent_name}[/bold green]")
-        for scenario in scenarios:
-            agent = agent_cls(user_id=f"eval_{scenario.name}")
-            try:
-                e2e, trs = await evaluate_scenario(scenario, agent, agent_name, console)
-                all_e2e[agent_name].append(e2e)
-                all_tasks[agent_name].extend(trs)
-            except Exception as e:
-                console.print(f"  [red]ERROR: {e}[/red]")
-                import traceback; traceback.print_exc()
-            finally:
-                await agent.reset()
+    for run in range(args.runs):
+        for agent_name, agent_cls in agents.items():
+            console.print(f"\n{'─'*65}")
+            console.print(f"[bold green]{agent_name}[/bold green] — run {run + 1}/{args.runs}")
+            for base_scenario in scenarios:
+                scenario = with_distractors(base_scenario, args.distractors, seed=run)
+                agent = agent_cls(user_id=f"eval_{scenario.name}")
+                try:
+                    e2e, trs = await evaluate_scenario(scenario, agent, agent_name, console, run)
+                    all_e2e[agent_name].append(e2e)
+                    all_tasks[agent_name].extend(trs)
+                except Exception as e:
+                    console.print(f"  [red]ERROR: {e}[/red]")
+                    import traceback; traceback.print_exc()
+                finally:
+                    await agent.reset()
 
     print_report(all_e2e, all_tasks)
-    save_results(all_tasks)
+    save_results(all_tasks, {
+        "llm": model, "runs": args.runs, "distractors": args.distractors,
+        "cognee_search_type": os.getenv("COGNEE_SEARCH_TYPE", "GRAPH_COMPLETION"),
+        "cognee_only_context": os.getenv("COGNEE_ONLY_CONTEXT", "1") != "0",
+        "cognee_temporal": os.getenv("COGNEE_TEMPORAL", "0") == "1",
+    })
 
 
 if __name__ == "__main__":

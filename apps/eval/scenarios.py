@@ -5,7 +5,7 @@ Design principles:
   - Every task specifies positive checks (tool+args) AND negative checks (must_not_call) separately
   - Difficulty levels test progressively harder memory capabilities
   - Includes distractor facts, ambiguous inputs, and no-action cases
-  - 10 tasks across 6 scenarios for meaningful statistical signal
+  - 18 tasks across 9 scenarios; use --runs and --distractors in run_eval.py for signal
 """
 
 from dataclasses import dataclass, field
@@ -453,6 +453,83 @@ SCENARIOS: list[Scenario] = [
     ),
 
 ]
+
+
+# ════════════════════════════════════════════════════════════════════════
+# Distractor pool (haystack growth)
+# ════════════════════════════════════════════════════════════════════════
+# With 4-8 seed facts per scenario, putting everything in the prompt is the
+# natural ceiling and retrieval can't show any benefit. These facts grow the
+# haystack without changing any ground truth. They name no client used in the
+# scenarios and carry no contract values, renewal dates, open tickets,
+# satisfaction scores, incidents or policies, so no task's correct action
+# depends on them.
+
+DISTRACTOR_POOL: list[str] = [
+    "Orion Logistics is headquartered in Rotterdam and uses our route-planning module.",
+    "Orion Logistics' IT lead is Pieter (pieter@orionlogistics.example).",
+    "Bluefin Media integrated our reporting API via the Python SDK in 2023.",
+    "Bluefin Media's offices moved from Leeds to Manchester in 2023.",
+    "Kestrel Energy runs our platform in a private-cloud deployment in Frankfurt.",
+    "Kestrel Energy's procurement contact is anna@kestrelenergy.example.",
+    "Northwind Foods asked for invoices in PDF format instead of CSV in 2023.",
+    "Northwind Foods' preferred meeting language is German.",
+    "Pinecrest Education uses single sign-on via Okta.",
+    "Pinecrest Education's academic year starts in September.",
+    "Vantage Motors attended our user conference in Lisbon in 2023.",
+    "Vantage Motors' data team uses Snowflake as their warehouse.",
+    "Helix Pharma requires all vendors to complete an annual security questionnaire.",
+    "Helix Pharma's compliance officer is Dr. Okafor (okafor@helixpharma.example).",
+    "Summit Outdoor sells mainly through its own web shop.",
+    "Summit Outdoor's head office is in Denver.",
+    "Coral Insurance uses our product only in their claims department.",
+    "Coral Insurance's main contact prefers phone calls on Tuesdays.",
+    "Granite Construction piloted our mobile app on three building sites in 2023.",
+    "Granite Construction's fiscal year ends in March.",
+    "Internal: the Warsaw office kitchen is cleaned every Friday afternoon.",
+    "Internal: the company all-hands meeting happens on the first Monday of each month.",
+    "Internal: expense reports are submitted through the finance portal.",
+    "Internal: the engineering team uses GitHub for source control.",
+    "Internal: the marketing team publishes a newsletter every second Thursday.",
+    "Internal: new laptops are ordered through IT with a two-week lead time.",
+    "Internal: the design system was migrated to Figma in 2023.",
+    "Internal: the support team's knowledge base lives in Confluence.",
+    "Internal: the sales kickoff in 2024 was held in Barcelona.",
+    "Internal: parking passes for the Krakow office are managed by reception.",
+    "Lumen Analytics evaluated our product in 2023 but chose a competitor.",
+    "Lumen Analytics' former contact was ivo@lumenanalytics.example.",
+    "Redwood Retail Group uses our dashboards on in-store tablets.",
+    "Redwood Retail Group's stores are mostly in the Pacific Northwest.",
+    "Atlas Freight requested training material in Spanish.",
+    "Atlas Freight's operations team works night shifts.",
+    "Meridian Hotels connected our booking analytics to their PMS in 2023.",
+    "Meridian Hotels' brand guidelines require navy blue in shared reports.",
+    "Quartz Semiconductors uses our platform for supplier quality tracking.",
+    "Quartz Semiconductors' main site is in Dresden.",
+]
+
+
+def with_distractors(scenario: Scenario, n: int, seed: int = 0) -> Scenario:
+    """Return a copy of `scenario` with `n` distractor facts mixed into seed_facts.
+
+    Distractors are interleaved at random positions (seeded) but the relative
+    order of the original facts is preserved, so "older fact first, UPDATE
+    later" ordering still holds for temporal scenarios.
+    """
+    if n <= 0:
+        return scenario
+    import random
+    rng = random.Random(f"{seed}:{scenario.name}")
+    extra = rng.sample(DISTRACTOR_POOL, min(n, len(DISTRACTOR_POOL)))
+    merged = list(scenario.seed_facts)
+    for fact in extra:
+        merged.insert(rng.randint(0, len(merged)), fact)
+    return Scenario(
+        name=scenario.name,
+        description=scenario.description,
+        seed_facts=merged,
+        tasks=scenario.tasks,
+    )
 
 
 def get_all_tasks() -> list[tuple[str, Task]]:

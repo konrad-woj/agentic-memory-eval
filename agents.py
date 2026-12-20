@@ -1,5 +1,5 @@
 """
-agents.py — Two LangGraph agent variants sharing a common base.
+agents.py — Agent variants sharing a common base.
 
 Only the memory backend differs. Everything else (LLM, tools, prompt, parsing) is shared.
 """
@@ -19,6 +19,14 @@ load_dotenv()
 OLLAMA_MODEL = os.getenv("LLM_MODEL", "llama3.1:8b")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 VECTOR_EMBEDDING_MODEL = os.getenv("VECTOR_EMBEDDING_MODEL", "BAAI/bge-large-en-v1.5")
+
+# Cognee retrieval. GRAPH_COMPLETION with only_context=True returns the graph
+# context Cognee retrieved, not an LLM-written answer, so the agent LLM sees the
+# same kind of input (facts) as the other agents. Set COGNEE_ONLY_CONTEXT=0 to
+# reproduce the original setup, where an extra LLM hop pre-answered the task.
+COGNEE_SEARCH_TYPE = os.getenv("COGNEE_SEARCH_TYPE", "GRAPH_COMPLETION")
+COGNEE_ONLY_CONTEXT = os.getenv("COGNEE_ONLY_CONTEXT", "1") != "0"
+COGNEE_TEMPORAL = os.getenv("COGNEE_TEMPORAL", "0") == "1"
 
 TOOL_PROMPT = """You have these tools. Call them by writing TOOL_CALL: tool(args) on its own line.
 
@@ -110,6 +118,7 @@ class BaseAgent(ABC):
         self.user_id = user_id
         self.action_log = ActionLog()
         self._llm = None
+        self.last_retrieval_error: str | None = None
 
     def _get_llm(self):
         if self._llm is None:
@@ -131,6 +140,7 @@ class BaseAgent(ABC):
 
     async def execute_task(self, instruction: str) -> dict[str, Any]:
         self.action_log.clear()
+        self.last_retrieval_error = None
         t0 = time.time()
 
         retrieved = await self.retrieve(instruction)
@@ -151,6 +161,7 @@ class BaseAgent(ABC):
             "tool_calls": tool_calls,
             "action_log": self.action_log.as_dicts(),
             "retrieved_context": retrieved,
+            "retrieval_error": self.last_retrieval_error,
             "latency_s": time.time() - t0,
         }
 
@@ -182,6 +193,35 @@ class BaselineAgent(BaseAgent):
 
     async def reset(self):
         self._memories.clear()
+        self.action_log.clear()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Full context: no retrieval at all (control)
+# ═══════════════════════════════════════════════════════════════════════
+
+class FullContextAgent(BaseAgent):
+    """Control: every stored fact goes into the prompt.
+
+    With small fact sets this is the natural ceiling for any retriever. If a
+    memory backend can't beat it, its retrieval isn't adding value yet; the
+    interesting regime is when the fact set grows (see --distractors).
+    """
+
+    def __init__(self, user_id: str = "default"):
+        super().__init__(user_id)
+        self._facts: list[str] = []
+
+    async def store_facts(self, facts: list[str]) -> dict[str, Any]:
+        t0 = time.time()
+        self._facts.extend(facts)
+        return {"stored": len(facts), "latency_s": time.time() - t0}
+
+    async def retrieve(self, query: str, top_k: int = 10) -> list[str]:
+        return list(self._facts)
+
+    async def reset(self) -> None:
+        self._facts.clear()
         self.action_log.clear()
 
 
@@ -243,6 +283,39 @@ class VectorAgent(BaseAgent):
 # Cognee: knowledge-graph memory
 # ═══════════════════════════════════════════════════════════════════════
 
+def flatten_cognee_results(results: Any) -> list[str]:
+    """Turn Cognee search output into a list of plain-text context lines.
+
+    Depending on access control and search type, Cognee returns strings, lists
+    of strings, chunk dicts ({"text": ...}) or per-dataset wrappers
+    ({"search_result": ...}). str()-ing those wrappers leaks UUIDs and dict
+    syntax into the prompt, so unwrap them first.
+    """
+    out: list[str] = []
+
+    def walk(item: Any) -> None:
+        if item is None:
+            return
+        if isinstance(item, str):
+            out.extend(line.strip() for line in item.splitlines() if line.strip())
+        elif isinstance(item, dict):
+            for key in ("search_result", "context_result", "text", "context"):
+                if key in item:
+                    walk(item[key])
+                    return
+            out.append(str(item))
+        elif isinstance(item, (list, tuple)):
+            for x in item:
+                walk(x)
+        elif hasattr(item, "search_result"):
+            walk(item.search_result)
+        else:
+            out.append(str(item))
+
+    walk(results)
+    return out
+
+
 class CogneeAgent(BaseAgent):
 
     def __init__(self, user_id: str = "default"):
@@ -268,19 +341,28 @@ class CogneeAgent(BaseAgent):
         import cognee
         await self._init_cognee()
         t0 = time.time()
-        await cognee.add("\n".join(facts), dataset_name=f"user_{self.user_id}")
-        await cognee.cognify()
+        dataset = f"user_{self.user_id}"
+        # One data item per fact, in the order given (oldest first), so chunks
+        # map to facts and CHUNKS search returns individual facts.
+        await cognee.add(list(facts), dataset_name=dataset)
+        await cognee.cognify(datasets=[dataset], temporal_cognify=COGNEE_TEMPORAL)
         return {"stored": len(facts), "latency_s": time.time() - t0}
 
     async def retrieve(self, query: str, top_k: int = 10) -> list[str]:
         import cognee
         from cognee import SearchType
         try:
-            results = await cognee.search(query_text=query, query_type=SearchType.GRAPH_COMPLETION)
-            return [str(r) for r in (results or [])[:top_k]]
+            results = await cognee.search(
+                query_text=query,
+                query_type=SearchType[COGNEE_SEARCH_TYPE],
+                top_k=top_k,
+                only_context=COGNEE_ONLY_CONTEXT,
+            )
         except Exception as e:
-            print(f"  [cognee retrieve error: {e}]")
+            self.last_retrieval_error = f"{type(e).__name__}: {e}"
+            print(f"  [cognee retrieve error: {self.last_retrieval_error}]")
             return []
+        return flatten_cognee_results(results)
 
     async def reset(self):
         import cognee
